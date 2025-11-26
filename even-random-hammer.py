@@ -30,6 +30,17 @@ class DivisionStrategy:
     ) -> int:  # noqa: D401
         raise NotImplementedError
 
+    # Optional hooks for deferred strategies.
+    def defer_division(self) -> bool:
+        """Whether immediate division should be skipped."""
+        return False
+
+    def should_apply_deferred(self, insertion_strategy: InsertionStrategy) -> bool:
+        return False
+
+    def apply_deferred(self, layout: "Layout", max_run: int) -> None:
+        return
+
 
 # --- Concrete strategies -------------------------------------------------- #
 
@@ -64,6 +75,36 @@ class MiddleDivision(DivisionStrategy):
     ) -> int:
         split_offset = (max_run + 1) // 2
         return segment_start + split_offset
+
+
+class DeferredMiddleDivision(MiddleDivision):
+    """
+    Defer inserting dividers until an insertion hammer completes, then split
+    overfull segments at their midpoints.
+    """
+
+    def choose_divider(
+        self, segment_start: int, segment_end: int, max_run: int, items: Sequence[int]
+    ) -> int:
+        length = segment_end - segment_start
+        return segment_start + length // 2
+
+    def defer_division(self) -> bool:
+        return True
+
+    def should_apply_deferred(self, insertion_strategy: InsertionStrategy) -> bool:
+        if isinstance(insertion_strategy, EvenRandomHammerInsertion):
+            return insertion_strategy._remaining == 0
+        return False
+
+    def apply_deferred(self, layout: "Layout", max_run: int) -> None:
+        while True:
+            segment = layout.first_violating_segment(max_run)
+            if not segment:
+                return
+            start, end = segment
+            divider_pos = self.choose_divider(start, end, max_run, layout.items)
+            layout.add_divider(divider_pos)
 
 
 # --- Core simulation ------------------------------------------------------ #
@@ -130,17 +171,23 @@ class Simulation:
         self.layout.insert_item(insert_at, self._next_item_id)
         self._next_item_id += 1
 
-        while True:
-            segment = self.layout.first_violating_segment(self.max_run)
-            if not segment:
-                break
-            start, end = segment
-            divider_pos = self.division_strategy.choose_divider(
-                start, end, self.max_run, self.layout.items
-            )
-            self.layout.add_divider(divider_pos)
+        if not self.division_strategy.defer_division():
+            while True:
+                segment = self.layout.first_violating_segment(self.max_run)
+                if not segment:
+                    break
+                start, end = segment
+                divider_pos = self.division_strategy.choose_divider(
+                    start, end, self.max_run, self.layout.items
+                )
+                self.layout.add_divider(divider_pos)
 
         self.insertion_strategy.note_step_complete()
+
+        if self.division_strategy.defer_division() and self.division_strategy.should_apply_deferred(
+            self.insertion_strategy
+        ):
+            self.division_strategy.apply_deferred(self.layout, self.max_run)
 
     def fullness(self) -> float:
         effective_dividers = 1 + len(self.layout.dividers)
@@ -173,6 +220,11 @@ def parse_args() -> argparse.Namespace:
         default=3,
         help="Number of steps to reuse a chosen insertion rank (h).",
     )
+    parser.add_argument(
+        "--deferred-division",
+        action="store_true",
+        help="Use deferred even splitting (insert dividers after each hammer completes).",
+    )
     parser.add_argument("--seed", type=int, default=None, help="Random seed for reproducibility.")
     parser.add_argument(
         "--sweep-h",
@@ -203,6 +255,7 @@ def main() -> None:
             seed=args.seed,
             output_prefix=args.output_prefix,
             runs=args.runs,
+            deferred=args.deferred_division,
         )
         print(f"Wrote CSV to {sweep_results.csv_path}")
         print(f"Wrote SVG plot to {sweep_results.svg_path}")
@@ -211,7 +264,11 @@ def main() -> None:
         return
 
     step_results, average_fullness = run_single_simulation(
-        steps=args.steps, max_run=args.max_run, hammer=args.hammer, seed=args.seed
+        steps=args.steps,
+        max_run=args.max_run,
+        hammer=args.hammer,
+        seed=args.seed,
+        deferred=args.deferred_division,
     )
     for step_number, snapshot, fullness in step_results:
         print(f"Step {step_number:02d}: {snapshot} | F={fullness:.3f}")
@@ -220,11 +277,17 @@ def main() -> None:
 
 
 def run_single_simulation(
-    *, steps: int, max_run: int, hammer: int, seed: Optional[int], collect_snapshots: bool = True
+    *,
+    steps: int,
+    max_run: int,
+    hammer: int,
+    seed: Optional[int],
+    collect_snapshots: bool = True,
+    deferred: bool = False,
 ) -> Tuple[List[Tuple[int, str, float]], float]:
     rng = random.Random(seed)
     insertion = EvenRandomHammerInsertion(h=hammer, rng=rng)
-    division = MiddleDivision()
+    division: DivisionStrategy = DeferredMiddleDivision() if deferred else MiddleDivision()
     layout = Layout(items=[], dividers=[])
     sim = Simulation(
         max_run=max_run,
@@ -251,7 +314,13 @@ class SweepResult:
 
 
 def sweep_h_range(
-    *, max_run: int, steps: int, seed: Optional[int], output_prefix: str, runs: int
+    *,
+    max_run: int,
+    steps: int,
+    seed: Optional[int],
+    output_prefix: str,
+    runs: int,
+    deferred: bool,
 ) -> SweepResult:
     results: List[Tuple[int, float, float, float]] = []
     for h in range(1, max_run + 1):
@@ -259,7 +328,12 @@ def sweep_h_range(
         for r in range(runs):
             run_seed = derive_seed(seed, h, r)
             _, avg = run_single_simulation(
-                steps=steps, max_run=max_run, hammer=h, seed=run_seed, collect_snapshots=False
+                steps=steps,
+                max_run=max_run,
+                hammer=h,
+                seed=run_seed,
+                collect_snapshots=False,
+                deferred=deferred,
             )
             run_values.append(avg)
         mean_f = sum(run_values) / len(run_values) if run_values else 0.0
