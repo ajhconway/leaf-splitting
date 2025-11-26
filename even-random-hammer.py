@@ -4,6 +4,8 @@ import argparse
 import csv
 import bisect
 import random
+import sys
+from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Iterable, List, Optional, Sequence, Tuple
@@ -237,10 +239,22 @@ def parse_args() -> argparse.Namespace:
         help="Filename prefix for sweep outputs (CSV and SVG).",
     )
     parser.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="Number of worker processes for sweep mode (1 runs serially).",
+    )
+    parser.add_argument(
         "--runs",
         type=int,
         default=1,
         help="When sweeping h, perform this many runs per h and aggregate min/max/mean.",
+    )
+    parser.add_argument(
+        "--sweep-max-h",
+        type=int,
+        default=None,
+        help="Upper bound (inclusive) for h during sweep. Default: B/2; set to B to sweep full range.",
     )
     return parser.parse_args()
 
@@ -249,13 +263,16 @@ def main() -> None:
     args = parse_args()
 
     if args.sweep_h:
+        sweep_max_h = args.sweep_max_h if args.sweep_max_h is not None else max(1, args.max_run // 2)
         sweep_results = sweep_h_range(
             max_run=args.max_run,
             steps=args.steps,
             seed=args.seed,
             output_prefix=args.output_prefix,
             runs=args.runs,
+            workers=args.workers,
             deferred=args.deferred_division,
+            h_max=sweep_max_h,
         )
         print(f"Wrote CSV to {sweep_results.csv_path}")
         print(f"Wrote SVG plot to {sweep_results.svg_path}")
@@ -320,26 +337,39 @@ def sweep_h_range(
     seed: Optional[int],
     output_prefix: str,
     runs: int,
+    workers: int,
     deferred: bool,
+    h_max: int,
 ) -> SweepResult:
-    results: List[Tuple[int, float, float, float]] = []
-    for h in range(1, max_run + 1):
-        run_values: List[float] = []
-        for r in range(runs):
-            run_seed = derive_seed(seed, h, r)
-            _, avg = run_single_simulation(
-                steps=steps,
-                max_run=max_run,
-                hammer=h,
-                seed=run_seed,
-                collect_snapshots=False,
-                deferred=deferred,
-            )
-            run_values.append(avg)
-        mean_f = sum(run_values) / len(run_values) if run_values else 0.0
-        min_f = min(run_values) if run_values else 0.0
-        max_f = max(run_values) if run_values else 0.0
-        results.append((h, mean_f, min_f, max_f))
+    jobs = [
+        (h, max_run, steps, seed, runs, deferred)
+        for h in range(1, min(max_run, h_max) + 1)
+    ]
+    results: List[Tuple[int, float, float, float]]
+    total_jobs = len(jobs)
+    if total_jobs:
+        _print_progress(0, total_jobs, label="sweep")
+    if workers and workers > 1:
+        try:
+            with ProcessPoolExecutor(max_workers=workers) as pool:
+                results = []
+                for res in pool.map(_compute_h_stats, jobs):
+                    results.append(res)
+                    _print_progress(len(results), total_jobs, label="sweep")
+        except Exception as exc:  # fall back if the environment disallows forking/spawning
+            print(f"[warn] Parallel sweep disabled ({exc}); running serially.", file=sys.stderr)
+            results = []
+            for job in jobs:
+                results.append(_compute_h_stats(job))
+                _print_progress(len(results), total_jobs, label="sweep")
+    else:
+        results = []
+        for job in jobs:
+            results.append(_compute_h_stats(job))
+            _print_progress(len(results), total_jobs, label="sweep")
+    if total_jobs:
+        _print_progress(total_jobs, total_jobs, label="sweep")
+        sys.stderr.write("\n")
 
     csv_path = Path(f"{output_prefix}.csv")
     write_csv(results, csv_path)
@@ -406,6 +436,37 @@ def write_svg_line_chart(
 </svg>
 """
     path.write_text(svg, encoding="ascii")
+
+
+def _compute_h_stats(job: Tuple[int, int, int, Optional[int], int, bool]) -> Tuple[int, float, float, float]:
+    h, max_run, steps, seed, runs, deferred = job
+    run_values: List[float] = []
+    for r in range(runs):
+        run_seed = derive_seed(seed, h, r)
+        _, avg = run_single_simulation(
+            steps=steps,
+            max_run=max_run,
+            hammer=h,
+            seed=run_seed,
+            collect_snapshots=False,
+            deferred=deferred,
+        )
+        run_values.append(avg)
+    mean_f = sum(run_values) / len(run_values) if run_values else 0.0
+    min_f = min(run_values) if run_values else 0.0
+    max_f = max(run_values) if run_values else 0.0
+    return h, mean_f, min_f, max_f
+
+
+def _print_progress(done: int, total: int, *, label: str) -> None:
+    if total <= 0:
+        return
+    pct = 100.0 * done / total
+    bar_len = 24
+    filled = int(bar_len * done / total)
+    bar = "#" * filled + "-" * (bar_len - filled)
+    sys.stderr.write(f"\r[{bar}] {pct:5.1f}% ({done}/{total}) {label}")
+    sys.stderr.flush()
 
 
 def derive_seed(base_seed: Optional[int], h: int, run_index: int) -> Optional[int]:
