@@ -82,7 +82,7 @@ class MiddleDivision(DivisionStrategy):
 class DeferredMiddleDivision(MiddleDivision):
     """
     Defer inserting dividers until an insertion hammer completes, then split
-    overfull segments at their midpoints.
+    each overfull segment into the minimal number of evenly sized pieces.
     """
 
     def choose_divider(
@@ -105,8 +105,29 @@ class DeferredMiddleDivision(MiddleDivision):
             if not segment:
                 return
             start, end = segment
-            divider_pos = self.choose_divider(start, end, max_run, layout.items)
-            layout.add_divider(divider_pos)
+            for divider_pos in self._balanced_dividers(start, end, max_run):
+                layout.add_divider(divider_pos)
+
+    def _balanced_dividers(self, segment_start: int, segment_end: int, max_run: int) -> List[int]:
+        """
+        Return divider positions that split the segment into the minimal number
+        of pieces whose lengths differ by at most 1 and are <= max_run.
+        """
+        length = segment_end - segment_start
+        if length <= max_run:
+            return []
+
+        parts = (length + max_run - 1) // max_run  # minimal piece count
+        base = length // parts
+        remainder = length % parts  # first 'remainder' pieces get +1
+
+        dividers: List[int] = []
+        pos = segment_start
+        for i in range(parts - 1):
+            piece_len = base + (1 if i < remainder else 0)
+            pos += piece_len
+            dividers.append(pos)
+        return dividers
 
 
 # --- Core simulation ------------------------------------------------------ #
@@ -256,6 +277,18 @@ def parse_args() -> argparse.Namespace:
         default=None,
         help="Upper bound (inclusive) for h during sweep. Default: B/2; set to B to sweep full range.",
     )
+    parser.add_argument(
+        "--sweep-min-h",
+        type=int,
+        default=1,
+        help="Lower bound (inclusive) for h during sweep. Default: 1.",
+    )
+    parser.add_argument(
+        "--sweep-step-h",
+        type=int,
+        default=1,
+        help="Step size when sweeping h. Default: 1.",
+    )
     return parser.parse_args()
 
 
@@ -263,7 +296,16 @@ def main() -> None:
     args = parse_args()
 
     if args.sweep_h:
+        if args.sweep_min_h < 1:
+            print("--sweep-min-h must be at least 1.", file=sys.stderr)
+            raise SystemExit(2)
+        if args.sweep_step_h < 1:
+            print("--sweep-step-h must be at least 1.", file=sys.stderr)
+            raise SystemExit(2)
         sweep_max_h = args.sweep_max_h if args.sweep_max_h is not None else max(1, args.max_run // 2)
+        if args.sweep_min_h > sweep_max_h:
+            print("--sweep-min-h cannot be greater than --sweep-max-h.", file=sys.stderr)
+            raise SystemExit(2)
         sweep_results = sweep_h_range(
             max_run=args.max_run,
             steps=args.steps,
@@ -272,7 +314,9 @@ def main() -> None:
             runs=args.runs,
             workers=args.workers,
             deferred=args.deferred_division,
+            h_min=args.sweep_min_h,
             h_max=sweep_max_h,
+            h_step=args.sweep_step_h,
         )
         print(f"Wrote CSV to {sweep_results.csv_path}")
         print(f"Wrote SVG plot to {sweep_results.svg_path}")
@@ -339,11 +383,13 @@ def sweep_h_range(
     runs: int,
     workers: int,
     deferred: bool,
+    h_min: int,
     h_max: int,
+    h_step: int,
 ) -> SweepResult:
     jobs = [
         (h, max_run, steps, seed, runs, deferred)
-        for h in range(1, min(max_run, h_max) + 1)
+        for h in range(max(1, h_min), h_max + 1, h_step)
     ]
     results: List[Tuple[int, float, float, float]]
     total_jobs = len(jobs)
@@ -376,7 +422,10 @@ def sweep_h_range(
     svg_path = Path(f"{output_prefix}.svg")
     # Use the mean values for the plot.
     mean_data = [(h, mean_f) for h, mean_f, _, _ in results]
-    write_svg_line_chart(mean_data, svg_path, max_run=max_run)
+    h_values = [h for h, _ in mean_data]
+    h_plot_min = min(h_values) if h_values else 1
+    h_plot_max = max(h_values) if h_values else 1
+    write_svg_line_chart(mean_data, svg_path, h_min=h_plot_min, h_max=h_plot_max)
     return SweepResult(data=results, csv_path=csv_path, svg_path=svg_path)
 
 
@@ -394,7 +443,8 @@ def write_svg_line_chart(
     width: int = 720,
     height: int = 420,
     margin: int = 50,
-    max_run: int,
+    h_min: int,
+    h_max: int,
 ) -> None:
     if not data:
         path.write_text("<svg xmlns='http://www.w3.org/2000/svg'/>", encoding="ascii")
@@ -404,9 +454,9 @@ def write_svg_line_chart(
     y_max = max(y_max, 1e-6) * 1.05
 
     def scale_x(h: int) -> float:
-        if max_run == 1:
+        if h_min == h_max:
             return margin + (width - 2 * margin) / 2
-        return margin + (h - 1) * (width - 2 * margin) / (max_run - 1)
+        return margin + (h - h_min) * (width - 2 * margin) / (h_max - h_min)
 
     def scale_y(value: float) -> float:
         return height - margin - value * (height - 2 * margin) / y_max
